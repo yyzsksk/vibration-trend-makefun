@@ -192,6 +192,14 @@ def tail_check(ct, cv, cy):
     return None,None
 
 def solve(t, v):
+    # sanitize: keep only finite, positive readings at strictly increasing finite times
+    clean_t=[]; clean_v=[]; last_t=None
+    for tt, vv in zip(t, v):
+        if isinstance(tt,(int,float)) and isinstance(vv,(int,float)) and math.isfinite(tt) and math.isfinite(vv) and vv>0 and (last_t is None or tt>last_t):
+            clean_t.append(float(tt)); clean_v.append(float(vv)); last_t=tt
+    t, v = clean_t, clean_v
+    if len(t)<4:
+        return {"label":"insufficient_data","onset_time":None}
     active=detect_floor(t,v)
     at=[tt for tt,a in zip(t,active) if a]; av=[vv for vv,a in zip(v,active) if a]
     if len(at)<15 or (at and at[-1]-at[0]<14):
