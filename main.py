@@ -20,7 +20,13 @@ def detect_floor(t, v):
     low=[x<=a for x in v]
     med_low=med([x for x,l in zip(v,low) if l]); med_high=med([x for x,l in zip(v,low) if not l])
     if med_high/med_low < 6.0: return [True]*len(v)
-    if sum(low[-8:])>=7 and any(not l for l in low[:-8]): return [True]*len(v)
+    if sum(low[-8:])>=7 and any(not l for l in low[:-8]):
+        # all-active only when the high readings are one bounded excursion in a
+        # low-baseline series (a spike), not when they are the series' regime
+        hi_idx=[i for i,l in enumerate(low) if not l]
+        if len(hi_idx)<=0.4*len(v) and hi_idx and hi_idx[-1]-hi_idx[0]<=0.5*len(v):
+            return [True]*len(v)
+        return [not l for l in low]
     # a modest-ratio low block filling the whole prefix that could serve as a
     # pre-change regime (>=6 readings spanning >=10 days) is a regime, not floor
     idx=[i for i,l in enumerate(low) if l]
@@ -165,11 +171,170 @@ def rise_onset(ct, s, pre_end_idx, end_level):
                 onset-=min(12.0, delay-4)
     return max(ct[0], onset)
 
-def tail_check(ct, cv, cy):
+def rise_onset2(ct, cy, r0):
+    """Model-based rise onset on the smoothed log series: windowed const+line
+    split search, then a line/pre-level intersection to undo the split bias."""
+    m=len(cy)
+    if r0<=0 or r0>=m: return None
+    lo=max(0, r0-18); hi=min(m, r0+max(24,(m-r0)//2))
+    if hi-lo<10: return None
+    ts=ct[lo:hi]; ys=cy[lo:hi]; n=len(ts)
+    py=[0.0]; py2=[0.0]; pt=[0.0]; pty=[0.0]; pt2=[0.0]
+    for x,y in zip(ts,ys):
+        py.append(py[-1]+y); py2.append(py2[-1]+y*y); pt.append(pt[-1]+x); pty.append(pty[-1]+x*y); pt2.append(pt2[-1]+x*x)
+    def cs(i,j):
+        cnt=j-i; ss=py[j]-py[i]; return (py2[j]-py2[i])-ss*ss/cnt
+    def ls(i,j):
+        cnt=j-i
+        if cnt<3: return cs(i,j)
+        st=pt[j]-pt[i]; sy=py[j]-py[i]; sty=pty[j]-pty[i]; st2=pt2[j]-pt2[i]; sy2=py2[j]-py2[i]
+        den=cnt*st2-st*st
+        if den<=1e-12: return cs(i,j)
+        b=(cnt*sty-st*sy)/den; a=(sy-b*st)/cnt
+        return max(sy2+cnt*a*a+b*b*st2-2*a*sy-2*b*sty+2*a*b*st,0.0)
+    best=None
+    for j in range(3, n-3):
+        sse=cs(0,j)+ls(j,n)
+        if best is None or sse<best[0]: best=(sse,j)
+    if best is None: return None
+    jl=best[1]; j=lo+jl
+    if j<=0: return ct[0]
+    if j>=m: return ct[-1]
+    return (ct[j-1]+ct[j])/2
+
+def rise_onset4(ct, s, r0):
+    """MLE onset under a flexible rise shape: const before tau, quadratic
+    after tau, fitted on the smoothed series. Localises accelerating rises
+    whose early slope is too shallow for threshold/split methods."""
+    m=len(s)
+    if r0<=0 or r0>=m: return None
+    w0=max(0, r0-40)
+    tref=ct[w0]; scale=50.0
+    P=[[0.0] for _ in range(9)]
+    for i in range(w0, m):
+        u=(ct[i]-tref)/scale; y=s[i]
+        vals=(1.0, u, u*u, u*u*u, u*u*u*u, y, u*y, u*u*y, y*y)
+        for k in range(9): P[k].append(P[k][-1]+vals[k])
+    def seg(k, i, j): return P[k][j-w0]-P[k][i-w0]
+    def const_sse(i, j):
+        cnt=seg(0,i,j); sy=seg(5,i,j); sy2=seg(8,i,j)
+        return sy2-sy*sy/cnt if cnt>0 else 0.0
+    def quad_sse(i, j):
+        cnt=seg(0,i,j)
+        if cnt<5: return const_sse(i,j)
+        S=[seg(k,i,j) for k in range(9)]
+        A=[[S[0],S[1],S[2]],[S[1],S[2],S[3]],[S[2],S[3],S[4]]]
+        rhs=[S[5],S[6],S[7]]
+        M=[row[:]+[rhs[k]] for k,row in enumerate(A)]
+        for c in range(3):
+            p=max(range(c,3), key=lambda r: abs(M[r][c]))
+            if abs(M[p][c])<1e-12: return const_sse(i,j)
+            M[c],M[p]=M[p],M[c]
+            for r in range(3):
+                if r!=c:
+                    f=M[r][c]/M[c][c]
+                    for cc in range(c,4): M[r][cc]-=f*M[c][cc]
+        coef=[M[k][3]/M[k][k] for k in range(3)]
+        return max(S[8]-(coef[0]*S[5]+coef[1]*S[6]+coef[2]*S[7]),0.0)
+    lo_t=max(w0+3, r0-25); hi_t=min(m-8, r0+max(10,(m-r0)//3))
+    if hi_t<=lo_t: return None
+    best=None
+    for tau in range(lo_t, hi_t+1):
+        sse=const_sse(w0,tau)+quad_sse(tau,m)
+        if best is None or sse<best[0]: best=(sse,tau)
+    tau=best[1]
+    return (ct[tau-1]+ct[tau])/2 if 0<tau<m else ct[0]
+
+def _quad_share(ct, ys, tau):
+    """Share of the fitted rise due to the quadratic term, fitting
+    y ~ a + b*u + c*u^2 (u in [0,1]) on [tau, end): high for accelerating
+    rises, ~0 or negative for linear/decelerating ones."""
+    m=len(ys)
+    if tau<0 or m-tau<6: return 0.0
+    t0=ct[tau]; D=ct[-1]-t0
+    if D<=0: return 0.0
+    S=[0.0]*5; Q=[0.0]*3
+    for k in range(tau, m):
+        u=(ct[k]-t0)/D; y=ys[k]; p=1.0
+        for e in range(5): S[e]+=p; p*=u
+        p=1.0
+        for e in range(3): Q[e]+=p*y; p*=u
+    A=[[S[a+b] for b in range(3)] for a in range(3)]
+    M=[row[:]+[Q[k]] for k,row in enumerate(A)]
+    for c in range(3):
+        piv=max(range(c,3), key=lambda r: abs(M[r][c]))
+        if abs(M[piv][c])<1e-12: return 0.0
+        M[c],M[piv]=M[piv],M[c]
+        for r in range(3):
+            if r!=c:
+                f=M[r][c]/M[c][c]
+                for cc in range(c,4): M[r][cc]-=f*M[c][cc]
+    a,b,c=[M[k][3]/M[k][k] for k in range(3)]
+    rise_fit=b+c
+    if rise_fit<=0.05: return 0.0
+    return c/rise_fit
+
+def rise_onset_best(ct, s, cy, r0):
+    """Choose between the split+intersection onset (o3) and the quadratic-MLE
+    onset (o4): o4 only on dense, low-noise series whose rise is genuinely
+    convex (a large quadratic share of the fitted rise); o3 otherwise."""
+    o3=rise_onset3(ct, s, cy, r0)
+    m=len(cy)
+    if m<8: return o3
+    gaps=[ct[i+1]-ct[i] for i in range(m-1)]
+    med_gap=med([g for g in gaps if g>0]) if gaps else 1.0
+    diffs=[abs(cy[i+1]-cy[i]) for i in range(m-1)]
+    sig=med(diffs)/0.954 if diffs else 0.0
+    if med_gap>2.5 or sig>0.046: return o3
+    o4=rise_onset4(ct, s, r0)
+    if o4 is None: return o3
+    if o3 is None: return o4
+    def tidx(x):
+        for i,tt in enumerate(ct):
+            if tt>=x: return i
+        return m-1
+    if _quad_share(ct, s, tidx(o4))>=0.25: return o4
+    return o3
+
+def rise_onset3(ct, s, cy, r0):
+    """Split on the smoothed series (stable), then intersect a line fitted on
+    the RAW log series with the raw pre-level (the q70 smoother biases the
+    kink late; the raw fit does not)."""
+    split_t=rise_onset2(ct, s, r0)
+    if split_t is None: return None
+    m=len(cy)
+    lo=max(0, r0-18); hi=min(m, r0+max(24,(m-r0)//2))
+    # reading index of the split point within the window
+    j=None
+    for i in range(lo, hi):
+        if ct[i]>=split_t: j=i; break
+    if j is None: j=hi-1
+    if hi-j<4 or j-lo<1: return split_t
+    ts=ct[j:hi]; ys=cy[j:hi]; n=len(ts)
+    st=sum(ts); sy=sum(ys); sty=sum(a*b for a,b in zip(ts,ys)); st2=sum(a*a for a in ts)
+    den=n*st2-st*st
+    if den<=1e-12: return split_t
+    b=(n*sty-st*sy)/den; a=(sy-b*st)/n
+    if b<=1e-5: return split_t
+    pre=cy[lo:j] if j-lo>=3 else cy[:max(3, r0)]
+    if len(pre)<2: return split_t
+    L0=med(pre)
+    x=(L0-a)/b
+    if split_t-20 <= x <= split_t+20 and ct[0]-1 <= x <= ct[-1]:
+        return x
+    return split_t
+
+def tail_check(ct, cv, cy, at=None):
     m=len(ct)
     if m<17: return None,None
     base=med(cy[:-8])
-    thr=base+0.09
+    # robust noise scale of the pre-tail series (successive diffs + MAD)
+    pre=cy[:-8]
+    diffs=[abs(pre[i+1]-pre[i]) for i in range(len(pre)-1)]
+    sig_d=med(diffs)/0.954 if diffs else 0.0
+    sig_m=1.4826*med([abs(x-base) for x in pre]) if pre else 0.0
+    sig=max(sig_d, 0.7*sig_m)
+    thr=base+max(0.09, 1.9*sig)
     elev_idx=[]
     for i in range(m-1, max(-1,m-11), -1):
         if cy[i]>thr: elev_idx.append(i)
@@ -178,6 +343,7 @@ def tail_check(ct, cv, cy):
     if cnt<2 or cnt>5: return None,None
     if first_elev < m-7: return None,None
     if cy[-1] <= base+0.05: return None,None
+    if med([cy[i] for i in elev_idx])-base < max(0.13, 2.6*sig): return None,None
     frac_earlier=sum(1 for i in range(first_elev) if cy[i]>thr)/max(1,first_elev)
     if frac_earlier>0.15: return None,None
     run=0; blocked=False
@@ -191,6 +357,15 @@ def tail_check(ct, cv, cy):
         frac_prev=sum(1 for x in prev if x>base+0.05)/len(prev)
         if frac_prev>0.35: return None,None
         if med(prev[-8:])>base+0.06: return None,None
+    # SPEC: both time calculations use the full active timestamps (glitches kept)
+    if at:
+        fe_t=ct[first_elev]
+        pre_dep=[tt for tt in at if tt<fe_t]
+        last_pre=pre_dep[-1] if pre_dep else fe_t
+        mid=(last_pre+fe_t)/2
+        if at[-1]-mid < 7:
+            return "insufficient_data", None
+        return None,None
     mid=(ct[first_elev-1]+ct[first_elev])/2 if first_elev>0 else ct[0]
     if ct[-1]-mid < 7:
         return "insufficient_data", None
@@ -260,12 +435,22 @@ def solve(t, v):
                 post=by[k:]; half=k+len(post)//2
                 e2=block_med(k,half) if half>k else block_med(k,B)
                 e3=block_med(half,B) if half<B else e2
-                is_rise=False
-                if ri and ri[0]<=sse*0.8:
+                is_rise=False; rise_k=None
+                if ri:
                     a,b=A["line_params"](ri[1],B)
-                    if b>0 and b*(bt[-1]-bt[ri[1]])>=0.18: is_rise=True
-                if e3-e2>=max(0.08,0.35*delta): is_rise=True
-                if not is_rise and k>=8:
+                    tot=b*(bt[-1]-bt[ri[1]]) if b>0 else 0.0
+                    if tot>=0.15 and ri[0]<=sse*0.92: is_rise=True; rise_k=ri[1]
+                if e3-e2>=max(0.08,0.35*delta):
+                    # the rise must already show by the third quarter of the
+                    # post segment, not only in a final-quarter tail bump
+                    segB=by[k:]
+                    if len(segB)>=8:
+                        q=len(segB)//4
+                        q1=med(segB[:q]); q3=med(segB[2*q:3*q])
+                        if q3-q1>=0.35*(e3-e2): is_rise=True
+                    else:
+                        is_rise=True
+                if k>=8:
                     pb=[0.0]; pb2=[0.0]
                     for x in by[:k]:
                         pb.append(pb[-1]+x); pb2.append(pb2[-1]+x*x)
@@ -285,29 +470,43 @@ def solve(t, v):
                         is_rise=True
                         label="sustained_rise"
                         end_level=med(s[-max(5,len(s)//5):])
-                        onset=rise_onset(ct,s,bidx[best[0]],end_level)
-                        if onset is None: onset=onset_from_block(best[0])
+                        onset=onset_from_block(best[0])
+                        if onset is None: onset=rise_onset_best(ct,s,cy,bidx[best[0]])
+                        if onset is None: onset=rise_onset(ct,s,bidx[best[0]],end_level)
                 if label is None:
                     if is_rise:
                         label="sustained_rise"
                         end_level=med(s[-max(5,len(s)//5):])
-                        onset=rise_onset(ct,s,bidx[k],end_level)
+                        r0=bidx[rise_k] if rise_k is not None else bidx[k]
+                        onset=rise_onset_best(ct,s,cy,r0)
+                        if onset is None: onset=rise_onset(ct,s,bidx[k],end_level)
                         if onset is None: onset=onset_from_block(k)
                     else:
                         label="step_stable"; onset=onset_from_block(k)
     if label in ("step_stable","sustained_rise","spike_recovery") and onset is not None:
-        # spec confirmation: >=6 pre readings spanning >=10d, >=7 post readings spanning >=14d (active, cleaned)
-        ri_on=None
-        for i,tt in enumerate(ct):
-            if tt>=onset: ri_on=i; break
-        if ri_on is not None:
-            pre_n=ri_on; post_n=len(ct)-ri_on
-            pre_span=(ct[ri_on-1]-ct[0]) if ri_on>=1 else 0
-            post_span=(ct[-1]-ct[ri_on]) if post_n>=1 else 0
-            if pre_n<6 or pre_span<10 or post_n<7 or post_span<14:
-                label=None; onset=None
+        # spec confirmation counts ACTIVE readings (glitches included):
+        # >=6 strictly before onset spanning >=10d, >=7 at/after onset spanning >=14d
+        # (1.5d tolerance absorbs onset-estimate error at the boundary)
+        pre=[tt for tt in at if tt<onset+1.5]; post=[tt for tt in at if tt>=onset-1.5]
+        pre_n=len(pre); post_n=len(post)
+        pre_span=(pre[-1]-pre[0]) if pre_n>=2 else 0
+        post_span=(post[-1]-post[0]) if post_n>=2 else 0
+        if pre_n<6 or pre_span<10 or post_n<7 or post_span<14:
+            label=None; onset=None
+    if label in ("step_stable","sustained_rise","spike_recovery") and onset is not None:
+        # Rule C precedence: if the tail pattern is a Rule C departure and the
+        # change found is carried by those few tail readings alone, the SPEC
+        # classifies it as insufficient_data, not as a confirmed change
+        lab2,_=tail_check(ct,cv,cy,at)
+        if lab2=="insufficient_data":
+            pre_vals=[cy[i] for i in range(len(cy)) if ct[i]<onset]
+            if pre_vals:
+                pl=med(pre_vals)
+                elev_after=sum(1 for i in range(len(cy)) if ct[i]>=onset and cy[i]>pl+0.09)
+                if elev_after<=5:
+                    label="insufficient_data"; onset=None
     if label is None:
-        label2,onset2=tail_check(ct,cv,cy)
+        label2,onset2=tail_check(ct,cv,cy,at)
         if label2: label=label2; onset=None
     if label is None:
         label="no_change"; onset=None
