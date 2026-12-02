@@ -19,8 +19,13 @@ def detect_floor(t, v):
     r,a,b = best
     low=[x<=a for x in v]
     med_low=med([x for x,l in zip(v,low) if l]); med_high=med([x for x,l in zip(v,low) if not l])
-    if med_high/med_low < 3.0: return [True]*len(v)
+    if med_high/med_low < 6.0: return [True]*len(v)
     if sum(low[-8:])>=7 and any(not l for l in low[:-8]): return [True]*len(v)
+    # a modest-ratio low block filling the whole prefix that could serve as a
+    # pre-change regime (>=6 readings spanning >=10 days) is a regime, not floor
+    idx=[i for i,l in enumerate(low) if l]
+    if med_high/med_low < 10.0 and idx==list(range(len(idx))) and len(idx)>=6 and t[idx[-1]]-t[idx[0]]>=10:
+        return [True]*len(v)
     return [not l for l in low]
 
 def remove_glitches(t, v):
